@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { chromium } from 'playwright';
 
 const origin = 'https://clipconvert-web-production.up.railway.app';
 const expectedScript = '20261130-facebook-recovery';
 const browser = await chromium.launch({ headless: true, args:['--no-sandbox'] });
+let downloadFixture;
 const screens=[{name:'desktop', width:1366,height:900},{name:'mobile',width:390,height:844}];
 
 try {
@@ -222,10 +225,37 @@ try {
   console.log('BROWSER_MISSING_FOLDER_RECOVERY_ZIP_FALLBACK_PASSED');
 
   // A save must finish on disk before confirmation can delete the server copy.
-  const downloadPage=await browser.newPage({acceptDownloads:true});
   const singleId='dddddddddddddddddddddddddddddddd';
   const fileBytes=Buffer.from('ClipConvert native download check');
   const receiptToken='confirmed-download-test-token-1234567890';
+  // Chromium cancels native downloads fulfilled by request interception
+  // (microsoft/playwright#28253). Serve real HTTP bytes so the assertions below
+  // verify a completed browser download, not an intercepted navigation.
+  downloadFixture=createServer(async (request,response)=>{
+    const path=new URL(request.url,'http://localhost').pathname;
+    if(path==='/api/download/'+singleId || path==='/api/download/'+singleId+'/folder'){
+      response.writeHead(200,{'Content-Type':'video/mp4',
+        'Content-Disposition':'attachment; filename="download-check.mp4"',
+        'Content-Length':String(fileBytes.length),'X-ClipConvert-Receipt':receiptToken});
+      response.end(fileBytes);
+      return;
+    }
+    const assets={'/':['index.html','text/html'],
+      '/assets/main.js':['main.js','text/javascript'],
+      '/assets/site.css':['site.css','text/css'],
+      '/assets/favicon.svg':['favicon.svg','image/svg+xml']};
+    const asset=assets[path];
+    if(!asset){response.writeHead(404);response.end();return;}
+    try{
+      const body=await readFile(new URL('../static/'+asset[0],import.meta.url));
+      response.writeHead(200,{'Content-Type':asset[1]});response.end(body);
+    }catch(error){response.writeHead(500);response.end(String(error));}
+  });
+  await new Promise((resolve,reject)=>{
+    downloadFixture.once('error',reject);downloadFixture.listen(0,'127.0.0.1',resolve);
+  });
+  const downloadOrigin='http://127.0.0.1:'+downloadFixture.address().port;
+  const downloadPage=await browser.newPage({acceptDownloads:true});
   let singleState='ready',singleConfirmations=0;
   await downloadPage.addInitScript(()=>{
     window.__saveClosed=false;window.__saveBytes=0;
@@ -239,11 +269,6 @@ try {
       id:singleId,state:singleState,progress:100,title:'Download check',format:'mp4',quality:0,
       ...(singleState==='ready'?{download_url:'/api/download/'+singleId,folder_url:'/api/download/'+singleId+'/folder'}:{})
     })}));
-  await downloadPage.route('**/api/download/'+singleId+'*',route=>route.fulfill({
-    status:200,contentType:'video/mp4',
-    headers:{'Content-Disposition':'attachment; filename="download-check.mp4"',
-      'Content-Length':String(fileBytes.length),'X-ClipConvert-Receipt':receiptToken},body:fileBytes
-  }));
   await downloadPage.route('**/api/downloads/prepare',route=>route.fulfill({
     status:200,contentType:'application/json',body:JSON.stringify({token:receiptToken,
       download_url:'/api/download/'+singleId+'?receipt='+receiptToken,
@@ -259,7 +284,7 @@ try {
     singleConfirmations++;singleState='downloaded';
     await route.fulfill({status:200,contentType:'application/json',body:'{"deleted":true}'});
   });
-  await downloadPage.goto(origin+'/?job='+singleId,{waitUntil:'domcontentloaded'});
+  await downloadPage.goto(downloadOrigin+'/?job='+singleId,{waitUntil:'domcontentloaded'});
   const singleLink=downloadPage.locator('#folderDownload');
   await singleLink.waitFor({state:'visible'});
   assert.notEqual(await singleLink.getAttribute('download'),null);
@@ -280,6 +305,7 @@ try {
     downloadPage.waitForEvent('download'),singleLink.click()
   ]);
   assert.equal(await download.failure(),null);
+  assert.deepEqual(await readFile(await download.path()),fileBytes);
   assert.equal(download.suggestedFilename(),'download-check.mp4');
   assert.equal(downloadPage.url(),converterUrl,'Downloading must not replace ClipConvert with an API page');
   assert.equal(singleConfirmations,1,'A native download alone must not acknowledge deletion');
@@ -292,6 +318,7 @@ try {
   ]);
   assert.equal(await retriedDownload.failure(),null,
     'Dismissing an unconfirmed native save must allow another download');
+  assert.deepEqual(await readFile(await retriedDownload.path()),fileBytes);
   assert.equal(singleConfirmations,1);
   await downloadPage.locator('#manualSaveConfirm').click();
   await downloadPage.waitForFunction(()=>document.querySelector('#manualSaveStatus').textContent.includes('removed from the online workspace'));
@@ -307,4 +334,5 @@ try {
   console.log('CLIPCONVERT_FIRST_PAINT_AND_MOBILE_PASSED');
 } finally {
   await browser.close();
+  if(downloadFixture)await new Promise(resolve=>downloadFixture.close(resolve));
 }
