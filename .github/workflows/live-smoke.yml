@@ -58,6 +58,17 @@ jobs:
                       if not chunk:break
                       total+=len(chunk)
                   return resp.status,first,dict(resp.headers),total
+          def confirm_saved(headers,total):
+              token={key.lower():value for key,value in headers.items()}.get("x-clipconvert-receipt")
+              assert token,"Download did not include a save receipt"
+              payload=json.dumps({"token":token,"bytes":total}).encode()
+              for attempt in range(6):
+                  status,body,_=request("/api/downloads/confirm",payload,"application/json")
+                  if status==200:
+                      assert json.loads(body)["deleted"],body
+                      return
+                  if status!=409 or attempt==5:raise AssertionError((status,body))
+                  time.sleep(.3)
           def multipart(fields,filename,content):
               bound="ClipConvertTestBound3f09"
               segments=[]
@@ -70,8 +81,8 @@ jobs:
                   code,body,_=request("/api/health")
                   data=json.loads(body)
                   assert code==200 and data["status"]=="ok" and data["ffmpeg"],data
-                  if "aac_mp4_audio" not in data.get("features",[]):
-                      raise RuntimeError("New upload release is not live yet")
+                  if "confirmed_download_cleanup" not in data.get("features",[]):
+                      raise RuntimeError("Confirmed-save cleanup release is not live yet")
                   print("OK: deployed health and FFmpeg",data,flush=True)
                   break
               except Exception as exc:
@@ -104,8 +115,12 @@ jobs:
           zcode,zbody,zheaders=request(job["folder_url"])
           assert zcode==200 and zbody.startswith(b"PK"),("Organized folder ZIP invalid",zcode,zbody[:50])
           assert "application/zip" in zheaders["Content-Type"],zheaders["Content-Type"]
+          assert json.loads(request("/api/jobs/"+jid)[1])["state"]=="ready"
+          # A standalone download stays available if the browser blocks saving.
+          retry_code,retry_body,_=request(job["folder_url"])
+          assert retry_code==200 and retry_body.startswith(b"PK"),("Folder retry unavailable",retry_code)
+          confirm_saved(zheaders,len(zbody))
           assert json.loads(request("/api/jobs/"+jid)[1])["state"]=="downloaded"
-          # Completed ZIP transfers intentionally delete the underlying file.
           print("SUCCESS: upload to MP3 + organized folder ZIP works on Railway",flush=True)
           # Release gate: verify the exact requested YouTube link completes as
           # both video and audio, and that both formats can actually be downloaded.
@@ -135,11 +150,13 @@ jobs:
                   code,body,headers,total=complete_download(state["download_url"])
                   assert code==200 and total>10000,("Download unavailable",fmt,code,total)
                   assert mime in headers["Content-Type"],("Wrong media type",fmt,headers["Content-Type"])
+                  assert int(headers["Content-Length"])==total,("Download length mismatch",fmt,total)
                   assert b"ftyp" in body[:48],("Invalid MP4 signature",body[:48])
               else:
-                  zstatus,zdata,zheaders=request(state["folder_url"])
+                  zstatus,zdata,headers,total=complete_download(state["folder_url"])
                   assert zstatus==200 and zdata[:2]==b"PK",("Broken folder download",fmt,zstatus,zdata[:80])
-                  total=len(zdata)
+              assert json.loads(request("/api/jobs/"+jid)[1])["state"]=="ready"
+              confirm_saved(headers,total)
               assert json.loads(request("/api/jobs/"+jid)[1])["state"]=="downloaded"
               print("YOUTUBE_URL_RESULT: WORKING",fmt,"download bytes checked:",total,flush=True)
           # Verify two different YouTube links become two independently
@@ -168,6 +185,7 @@ jobs:
           import zipfile
           with urllib.request.urlopen(base+batch["download_url"],timeout=90) as response:
               blob=response.read(110_000_001)
+              batch_headers=dict(response.headers)
               assert len(blob)<=110_000_000,"Batch archive unexpectedly large"
               assert response.headers["Content-Type"]=="application/zip",response.headers["Content-Type"]
           with zipfile.ZipFile(io.BytesIO(blob)) as archive:
@@ -177,6 +195,9 @@ jobs:
               assert len({p.split("/")[0] for p in media})==2,names
               assert "Batch Results.txt" in names,names
               assert all(archive.getinfo(p).compress_type==zipfile.ZIP_STORED for p in media)
+          retained=json.loads(request("/api/batches/"+batch_id)[1])
+          assert retained["available"]==2,retained
+          confirm_saved(batch_headers,len(blob))
           after=json.loads(request("/api/batches/"+batch_id)[1])
           assert after["available"]==0 and after["succeeded"]==2,after
           assert all(item["state"]=="downloaded" for item in after["items"]),after

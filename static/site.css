@@ -651,3 +651,28 @@ body.premium-ui .manual-download-panel .batch-note{margin:11px 0 0;color:#aabdd5
 body.premium-ui .batch-item-download[aria-disabled="true"]{opacity:.55;pointer-events:none}
 body.premium-ui .batch-panel .fallback-button{margin-top:10px}
 @media(max-width:540px){body.premium-ui .download-modes{grid-template-columns:1fr;gap:8px}body.premium-ui .download-mode{padding:12px 14px}body.premium-ui .autosave-panel,body.premium-ui .manual-download-panel{padding:14px}}
+
+/* The same converter runs inside the Shorts Factory studio. */
+html[data-embedded="true"],html[data-embedded="true"] body.premium-ui{background:#0d121b;min-height:0}
+html[data-embedded="true"] .ambient,
+html[data-embedded="true"] .site-header,
+html[data-embedded="true"] .hero>.eyebrow,
+html[data-embedded="true"] .hero>h1,
+html[data-embedded="true"] .hero-description,
+html[data-embedded="true"] .hero-caption,
+html[data-embedded="true"] .feature-strip,
+html[data-embedded="true"] .how,
+html[data-embedded="true"] .bottom-cta,
+html[data-embedded="true"] .footer{display:none!important}
+html[data-embedded="true"] body.premium-ui .shell{max-width:none;padding:0 2px}
+html[data-embedded="true"] body.premium-ui .hero{padding:0;margin:0}
+html[data-embedded="true"] body.premium-ui .converter-card{margin:0;width:100%;max-width:none;padding:26px;background:linear-gradient(125deg,#18251e,#101722);border-color:#3c5330;box-shadow:none}
+html[data-embedded="true"] body.premium-ui .card-kicker,
+html[data-embedded="true"] body.premium-ui .job-label,
+html[data-embedded="true"] body.premium-ui .overline{color:#c5fc51}
+html[data-embedded="true"] body.premium-ui .convert-button,
+html[data-embedded="true"] body.premium-ui .download-button,
+html[data-embedded="true"] body.premium-ui .autosave-choose{background:#c5fc51;color:#13200b}
+html[data-embedded="true"] body.premium-ui .recent-downloads{margin:24px 0}
+html[data-embedded="true"] #manualSavePanel{margin-top:20px}
+@media(max-width:540px){html[data-embedded="true"] body.premium-ui .converter-card{padding:18px}html[data-embedded="true"] .card-trust{display:none}}

@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 from email.message import EmailMessage
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 from urllib.request import Request as HttpRequest, urlopen
 from typing import Literal
 import yt_dlp
@@ -29,6 +29,10 @@ QUALITIES={"mp3":(0,128,192,320),"mp4":(0,360,720,1080,1440,2160)}
 STORE=StateStore(database_path(MEDIA))
 jobs=STORE.load("job")
 batches=STORE.load("batch")
+download_receipts=STORE.load("download_receipt")
+for _receipt in download_receipts.values():
+    if _receipt.get("status")=="streaming":
+        _receipt.update(status="pending",bytes=None)
 contact_quota=defaultdict(list,STORE.load("contact_quota"))
 mutex=threading.RLock()
 _last_saved={}
@@ -162,9 +166,12 @@ def source_default_title(vid:str)->str:
 
 
 def public(job):
-    fields=("id","state","progress","message","title","thumbnail","duration","format","quality","actual_quality","audio_codec","audio_channels","error","cancel_requested")
+    fields=("id","state","progress","message","title","thumbnail","duration","format","quality","actual_quality","audio_codec","audio_channels","error","error_code","cancel_requested")
     data={key:job.get(key) for key in fields}
-    if job["state"]=="error" and job.get("video_id") and not job.get("batch_id") and int(job.get("retry_count",0))<2:
+    data["retryable"]=job.get("retryable",True)
+    if job.get("video_id") and not job.get("batch_id") and (
+            job["state"]=="downloaded" or
+            (job["state"]=="error" and job.get("retryable",True) and int(job.get("retry_count",0))<2)):
         data["retry_url"]="/api/jobs/"+job["id"]+"/retry"
     if job["state"] in ("queued","working"):
         waiting=[k for k,v in jobs.items() if v.get("state") in ("queued","working")]
@@ -196,6 +203,109 @@ def reserve_downloads(ids):
     with mutex:
         for jid in set(ids):transfer_refs[jid]+=1
 
+
+def receipt_key(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def persist_download_receipt(key,record):
+    try:STORE.put("download_receipt",key,record)
+    except (OSError,sqlite3.OperationalError):
+        # A full volume must not block saving already-converted media. Retain
+        # the receipt in memory; a restart can only prevent deletion, not cause it.
+        log.warning("Could not persist download receipt")
+
+
+def receipt_targets(ids):
+    targets={}
+    for jid in dict.fromkeys(ids):
+        job=jobs.get(jid)
+        if not job or job.get("state")!="ready" or not job.get("file"):
+            raise HTTPException(409,"This download is no longer ready.")
+        media=Path(job["file"])
+        if not media.is_file():
+            raise HTTPException(404,"The converted media is no longer available.")
+        if not job.get("media_generation"):
+            job["media_generation"]=uuid.uuid4().hex
+            try:save_job(jid,True)
+            except (OSError,sqlite3.OperationalError):
+                log.warning("Could not persist download generation")
+        targets[jid]={"generation":job["media_generation"],"bytes":media.stat().st_size}
+    return targets
+
+
+def create_download_receipt(ids,route):
+    with mutex:
+        if len(download_receipts)>=4096:
+            raise HTTPException(503,"Too many pending downloads. Please try again shortly.")
+        token=secrets.token_urlsafe(32)
+        key=receipt_key(token)
+        record={"route":route,"jobs":receipt_targets(ids),"status":"pending",
+                "bytes":None,"created":time.time()}
+        download_receipts[key]=record
+        persist_download_receipt(key,record)
+        return token
+
+
+def start_download_receipt(ids,route,token=None):
+    with mutex:
+        if token is None:
+            token=create_download_receipt(ids,route)
+        key=receipt_key(token)
+        record=download_receipts.get(key)
+        if (not record or record.get("route")!=route or
+            record.get("jobs")!=receipt_targets(ids)):
+            raise HTTPException(409,"This download receipt does not match the selected files.")
+        if record.get("status") in ("streaming","confirmed"):
+            raise HTTPException(409,"This download is already transferring or was already confirmed.")
+        record.update(status="streaming",bytes=None)
+        persist_download_receipt(key,record)
+        return token
+
+
+def finish_download_receipt(token,complete,byte_count):
+    with mutex:
+        key=receipt_key(token)
+        record=download_receipts.get(key)
+        if not record or record.get("status")!="streaming":return
+        record.update(status="complete" if complete else "pending",
+                      bytes=byte_count if complete else None)
+        persist_download_receipt(key,record)
+
+
+class DownloadStreamingResponse(StreamingResponse):
+    """Release a transfer even if the client disconnects before its first byte.
+
+    A generator's finally block never runs if iteration never starts. Keep the
+    reservation tied to the ASGI response lifecycle instead, including failures
+    while sending the headers. The cleanup callback runs at most once.
+    """
+    def __init__(self,content,*,finish,**kwargs):
+        super().__init__(content,**kwargs)
+        self._download_source=content
+        self._download_finish=finish
+        self._download_finalized=False
+
+    async def __call__(self,scope,receive,send):
+        sent=False
+        try:
+            await super().__call__(scope,receive,send)
+            sent=True
+        finally:
+            try:
+                self._download_source.close()
+            except ValueError:
+                # A cancelled threadpool read can still be unwinding. Its
+                # generator will close normally; release the reservation now.
+                pass
+            finally:
+                with mutex:
+                    finalize=not self._download_finalized
+                    self._download_finalized=True
+                if finalize:
+                    self._download_finish(sent)
+
+
 def finish_downloads(ids,completed):
     affected_batches=set()
     with mutex:
@@ -210,6 +320,9 @@ def finish_downloads(ids,completed):
             if not job or job.get("state")!="ready":continue
             if job.get("batch_id"):affected_batches.add(job["batch_id"])
             shutil.rmtree(MEDIA/jid,ignore_errors=True)
+            if (MEDIA/jid).exists():
+                log.warning("Could not delete confirmed download %s",jid)
+                continue
             job.update(state="downloaded",file=None,
                        message="Downloaded · server copy deleted",ended=time.time())
             try:save_job(jid,True)
@@ -224,26 +337,37 @@ def finish_downloads(ids,completed):
         if not restarted:
             resume_waiting_batch()
 
-def stream_file_after_download(path,filename,media_type,jid,batch_id=None):
+def stream_file_after_download(path,filename,media_type,jid,batch_id=None,receipt=None):
+    """Stream media; delete only after its completed-save receipt is confirmed."""
+    size=path.stat().st_size
     if batch_id:begin_batch_transfer(batch_id,"manual")
+    try:token=start_download_receipt([jid],"/api/download/"+jid,receipt)
+    except Exception:
+        if batch_id:end_batch_transfer(batch_id)
+        raise
     reserve_downloads([jid])
+    complete=False
+    byte_count=0
     def content():
-        complete=False
-        try:
-            with path.open("rb") as src:
-                while True:
-                    part=src.read(1024*1024)
-                    if not part:
-                        complete=True
-                        break
-                    yield part
-        finally:
-            try:finish_downloads([jid],complete)
+        nonlocal complete,byte_count
+        with path.open("rb") as src:
+            while True:
+                part=src.read(1024*1024)
+                if not part:
+                    complete=True
+                    break
+                byte_count+=len(part)
+                yield part
+    def finish(sent):
+        with mutex:
+            try:finish_downloads([jid],False)
             finally:
                 if batch_id:end_batch_transfer(batch_id)
-    return StreamingResponse(content(),media_type=media_type,
+            finish_download_receipt(token,sent and complete and byte_count==size,byte_count)
+    return DownloadStreamingResponse(content(),finish=finish,media_type=media_type,
         headers={"Content-Disposition":'attachment; filename="'+filename+'"',
-                 "Cache-Control":"no-store"})
+                 "X-ClipConvert-Receipt":token,"X-ClipConvert-Confirm":"/api/downloads/confirm",
+                 "Content-Length":str(size),"Cache-Control":"no-store"})
 
 def save_job(jid,force=False):
     job=jobs.get(jid)
@@ -300,6 +424,8 @@ def change(jid,**kwargs):
             previous=jobs[jid].get("state")
             jobs[jid].update(kwargs)
             current=jobs[jid].get("state")
+            if current=="ready" and previous!="ready":
+                jobs[jid]["media_generation"]=uuid.uuid4().hex
             if current in ("ready","error") and current!=previous:
                 category="converted" if current=="ready" else "failed"
                 STORE.increment(category)
@@ -331,11 +457,13 @@ def cleanup():
     now=time.time()
     with mutex:
         expired=[k for k,j in jobs.items() if j["state"] in ("ready","downloaded","error","cancelled") and now-j.get("ended",now)>TTL
+            and not transfer_refs.get(k)
             and not (j.get("batch_id") in batches and (
                 batches[j["batch_id"]].get("state") in ("working","stopping") or
                 now-batches[j["batch_id"]].get("ended",now)<=TTL))]
         expired_batches=[bid for bid,b in batches.items()
-            if b["state"] in ("complete","partial","failed","stopped") and now-b.get("ended",now)>TTL]
+            if b["state"] in ("complete","partial","failed","stopped") and now-b.get("ended",now)>TTL
+            and not any(transfer_refs.get(jid) for jid in b.get("job_ids",[]))]
         # Free expired files FIRST: SQLite writes cannot succeed on a full disk.
         for k in expired:
             shutil.rmtree(MEDIA/k,ignore_errors=True)
@@ -352,6 +480,10 @@ def cleanup():
         for bid in expired_batches:
             batches.pop(bid,None)
             STORE.drop("batch",bid)
+        for key,record in list(download_receipts.items()):
+            if now-record.get("created",now)>TTL and record.get("status")!="streaming":
+                download_receipts.pop(key,None)
+                STORE.drop("download_receipt",key)
         for bucket in (contact_quota,):
             for ip in list(bucket):
                 old_values=bucket[ip]
@@ -648,6 +780,49 @@ def youtube_access_challenge(exc:Exception)->bool:
         "http error 429", "too many requests"))
 
 
+def conversion_error(url:str,exc:Exception)->dict:
+    """Explain source failures without leaking yt-dlp internals or guessing privacy.
+
+    Facebook's current extractor distinguishes missing public media from age
+    and login requirements. Retrying those unchanged links cannot fix access;
+    temporary network and unclassified extraction failures remain retryable.
+    """
+    reason=str(exc).lower()
+    if is_facebook_source(url) and isinstance(exc,yt_dlp.utils.DownloadError):
+        if "age-restricted" in reason or "age restricted" in reason:
+            return {"error":"Facebook requires age verification for this video. Upload the original media file to convert it here.",
+                    "error_code":"facebook_age_restricted","retryable":False}
+        if any(term in reason for term in (
+                "login required", "log in to continue", "you must log in",
+                "only available for registered users",
+                "requires authentication", "content requires authentication",
+                "video is private", "private video")):
+            return {"error":"Facebook requires sign-in to access this video. ClipConvert can read publicly accessible videos; upload the original media file to convert this one.",
+                    "error_code":"facebook_login_required","retryable":False}
+        if any(term in reason for term in (
+                "no video found", "video is not available", "video unavailable",
+                "video has been removed", "video does not exist")):
+            return {"error":"Facebook did not make this video's media available to the converter. It may still play in your Facebook browser. Upload the original media file to convert it here.",
+                    "error_code":"facebook_video_unavailable","retryable":False}
+        if "cannot parse data" in reason:
+            return {"error":"Facebook did not provide readable video information for this link. Check that the video is available to everyone, or upload the original media file.",
+                    "error_code":"facebook_metadata_unavailable","retryable":True}
+        if any(term in reason for term in (
+                "timed out", "timeout", "connection reset", "connection refused",
+                "network is unreachable", "temporary failure", "too many requests",
+                "http error 429", "http error 500", "http error 502",
+                "http error 503", "http error 504")):
+            return {"error":"Facebook is temporarily unavailable to the converter. Wait a moment and retry this video.",
+                    "error_code":"facebook_temporary_error","retryable":True}
+    if is_youtube_source(url) and youtube_access_challenge(exc):
+        return {"error":("YouTube is requiring sign-in verification from this server. "
+                         "This link cannot be converted here right now. If you have the media file, "
+                         "choose Upload File to convert it instead."),
+                "error_code":"youtube_verification_required","retryable":True}
+    return {"error":str(exc) if isinstance(exc,ValueError) else "Conversion failed. This video may be restricted or temporarily unavailable.",
+            "error_code":"conversion_failed","retryable":True}
+
+
 def fetch_public_video_info(url:str,opts:dict,fmt:str,quality:int,notify=None)->tuple[dict,dict]:
     """Resolve a public YouTube video with bounded, ordinary client fallbacks.
 
@@ -707,7 +882,8 @@ def convert(jid,vid,fmt,quality):
         require_running(jid)
         ensure_disk_space()
         pause_if_low_capacity(jid,BATCH_MP4_WORKSPACE_MB if fmt=="mp4" else MIN_FREE_MB+200)
-        change(jid,state="working",progress=3,message="Checking video…")
+        change(jid,state="working",progress=3,message="Checking video…",
+               error=None,error_code=None,retryable=True)
         opts={"source_address":"::" if os.getenv("PREFER_IPV6")=="1" else "0.0.0.0","js_runtimes":{"node":{}},"quiet":True,"no_warnings":True,"noplaylist":True,"ignoreerrors":False,
               "cachedir":False,"socket_timeout":20,"retries":2,"fragment_retries":2,
               "concurrent_fragment_downloads":min(8,max(1,int(os.getenv("DOWNLOAD_FRAGMENTS","6")))),
@@ -781,14 +957,8 @@ def convert(jid,vid,fmt,quality):
                    error=None,ended=time.time())
             return
         log.warning("Job %s failed: %s",jid,type(exc).__name__)
-        text=str(exc).lower()
-        if is_youtube_source(url) and youtube_access_challenge(exc):
-            msg=("YouTube is requiring sign-in verification from this server. "
-                 "This link cannot be converted here right now. If you have the media file, "
-                 "choose Upload File to convert it instead.")
-        else:
-            msg=str(exc) if isinstance(exc,ValueError) else "Conversion failed. This video may be restricted or temporarily unavailable."
-        change(jid,state="error",progress=0,message="Conversion failed",error=msg,ended=time.time())
+        change(jid,state="error",progress=0,message="Conversion failed",
+               **conversion_error(url,exc),ended=time.time())
 
 @app.middleware("http")
 async def headers(request:Request,call_next):
@@ -833,7 +1003,7 @@ def health():
             "youtube_ip_fallback":os.getenv("YOUTUBE_IP_FALLBACK","1")=="1",
             "features":["upload","youtube","thumbnail","best_quality_auto",
                         "organized_folders","parallel_fragments","batch_links",
-                        "aac_mp4_audio","durable_jobs","contact_inbox","retry","browser_autosave","facebook_public_videos"]}
+                        "aac_mp4_audio","durable_jobs","contact_inbox","retry","browser_autosave","facebook_public_videos","facebook_error_details","standalone_download_retry","confirmed_download_cleanup"]}
 
 
 def run_queued_conversion(jid:str,vid:str,fmt:str,quality:int)->None:
@@ -867,6 +1037,9 @@ def public_batch(batch:dict)->dict:
         result={"id":batch["id"],"state":batch["state"],"format":batch["format"],
                 "quality":batch["quality"],"total":len(batch["job_ids"]),
                 "processed":done,"succeeded":successes,"failed":sum(i["state"]=="error" for i in items),
+                "retryable_failed":sum(jobs[jid]["state"]=="error" and jobs[jid].get("retryable",True)
+                                       and int(jobs[jid].get("retry_count",0))<2
+                                       for jid in batch["job_ids"] if jid in jobs),
                 "cancelled":sum(i["state"]=="cancelled" for i in items),
                 "paused":paused,
                 "workspace_required_mb":BATCH_MP4_WORKSPACE_MB if batch["format"]=="mp4" else MIN_FREE_MB+200,
@@ -1063,17 +1236,21 @@ def retry_job(jid:str):
         if not j: raise HTTPException(404,"This conversion has expired.")
         if j.get("batch_id"):
             raise HTTPException(400,"Use Retry failed videos on the batch instead.")
-        if j["state"]!="error":
-            raise HTTPException(409,"Only failed jobs can be retried.")
+        if j["state"] not in ("error","downloaded"):
+            raise HTTPException(409,"Only failed conversions or completed downloads can be converted again.")
         if not j.get("video_id"):
             raise HTTPException(400,"Upload an original media file again to retry.")
-        if int(j.get("retry_count",0))>=2:
+        regenerating=j["state"]=="downloaded"
+        if not regenerating and not j.get("retryable",True):
+            raise HTTPException(409,j.get("error") or "This source is unavailable. Upload the original media file instead.")
+        if not regenerating and int(j.get("retry_count",0))>=2:
             raise HTTPException(429,"This video reached its retry limit.")
         if sum(x["state"] in ("queued","working","receiving") for x in jobs.values())>=MAX_QUEUE_JOBS:
             raise HTTPException(503,"The conversion queue is full.")
-        j.update(state="queued",progress=0,error=None,
-                 retry_count=int(j.get("retry_count",0))+1,
-                 message="Retry queued…",ended=None)
+        j.update(state="queued",progress=0,error=None,error_code=None,retryable=True,
+                 retry_count=0 if regenerating else int(j.get("retry_count",0))+1,
+                 actual_quality=None,audio_codec=None,audio_channels=None,
+                 message="Converting again…" if regenerating else "Retry queued…",ended=None)
         save_job(jid,True)
     threading.Thread(target=run_queued_conversion,
         args=(jid,j["video_id"],j["format"],j["quality"]),daemon=True).start()
@@ -1088,14 +1265,14 @@ def retry_batch(bid:str):
         if b["state"] not in ("failed","partial"):
             raise HTTPException(409,"Only completed batches with failures can be retried.")
         items=[jobs[jid] for jid in b["job_ids"] if jid in jobs and jobs[jid]["state"]=="error"
-               and int(jobs[jid].get("retry_count",0))<2]
+               and jobs[jid].get("retryable",True) and int(jobs[jid].get("retry_count",0))<2]
         if not items:
             raise HTTPException(409,"No retryable failed videos remain.")
         waiting=sum(j["state"] in ("queued","working","receiving") for j in jobs.values())
         if waiting+len(items)>MAX_QUEUE_JOBS:
             raise HTTPException(503,"The queue is full.")
         for item in items:
-            item.update(state="queued",progress=0,error=None,ended=None,
+            item.update(state="queued",progress=0,error=None,error_code=None,retryable=True,ended=None,
                         retry_count=int(item.get("retry_count",0))+1,
                         message="Retry queued…")
             save_job(item["id"],True)
@@ -1167,7 +1344,8 @@ def resume_paused_batch(bid:str):
         return public_batch(batch)
 
 
-def stream_zip(entries:list[tuple[str,Path|str]],filename:str,job_ids=None,batch_id=None):
+def stream_zip(entries:list[tuple[str,Path|str]],filename:str,job_ids=None,batch_id=None,
+               receipt=None,receipt_route=None):
     """Create an ordinary ZIP directly over HTTP; never duplicate media on disk.
 
     ZipFile supports unseekable sinks. The bounded queue gives backpressure so
@@ -1175,11 +1353,18 @@ def stream_zip(entries:list[tuple[str,Path|str]],filename:str,job_ids=None,batch
     """
     job_ids=list(job_ids or [])
     if batch_id:begin_batch_transfer(batch_id,"manual")
+    try:
+        token=start_download_receipt(job_ids,receipt_route or "zip:"+",".join(job_ids),receipt) if job_ids else None
+    except Exception:
+        if batch_id:end_batch_transfer(batch_id)
+        raise
     if job_ids:reserve_downloads(job_ids)
+    success=False
+    byte_count=0
+    closed=threading.Event()
     def chunks():
-        success=False
+        nonlocal success,byte_count
         pending=queue.Queue(maxsize=16)
-        closed=threading.Event()
         finished=object()
 
         class Sink:
@@ -1230,18 +1415,25 @@ def stream_zip(entries:list[tuple[str,Path|str]],filename:str,job_ids=None,batch
                     return
                 if isinstance(part,Exception):
                     raise part
+                byte_count+=len(part)
                 yield part
         finally:
             closed.set()
+
+    def finish(sent):
+        closed.set()
+        with mutex:
             try:
-                if job_ids:finish_downloads(job_ids,success)
+                if job_ids:finish_downloads(job_ids,False)
             finally:
                 if batch_id:end_batch_transfer(batch_id)
+            if token:finish_download_receipt(token,sent and success,byte_count)
 
-    return StreamingResponse(
-        chunks(),media_type="application/zip",
+    return DownloadStreamingResponse(
+        chunks(),finish=finish,media_type="application/zip",
         headers={"Content-Disposition":("attachment; filename=clipconvert.zip; filename*=UTF-8''"+
                  __import__("urllib.parse",fromlist=["quote"]).quote(filename)),
+                 **({"X-ClipConvert-Receipt":token,"X-ClipConvert-Confirm":"/api/downloads/confirm"} if token else {}),
                  "Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
 
 
@@ -1265,18 +1457,19 @@ def stream_batch_autosave(bid:str,jid:str):
         try:finish_downloads([jid],False)
         finally:end_batch_transfer(bid)
         raise HTTPException(404,"The completed video is no longer on the server.")
+    completed=False
     def chunks():
-        completed=False
+        nonlocal completed
+        with media.open("rb") as source:
+            while True:
+                data=source.read(1024*1024)
+                if not data:
+                    completed=True
+                    break
+                yield data
+    def finish(sent):
         try:
-            with media.open("rb") as source:
-                while True:
-                    data=source.read(1024*1024)
-                    if not data:
-                        completed=True
-                        break
-                    yield data
-        finally:
-            if completed:
+            if sent and completed:
                 with mutex:
                     current=jobs.get(jid)
                     if current and current["state"]=="ready":
@@ -1285,9 +1478,10 @@ def stream_batch_autosave(bid:str,jid:str):
                         try:save_job(jid,True)
                         except (OSError,sqlite3.OperationalError):
                             log.warning("Could not persist completed auto-save transfer")
+        finally:
             try:finish_downloads([jid],False)
             finally:end_batch_transfer(bid)
-    return StreamingResponse(chunks(),
+    return DownloadStreamingResponse(chunks(),finish=finish,
         media_type="audio/mpeg" if job["format"]=="mp3" else "video/mp4",
         headers={"Content-Length":str(media.stat().st_size),
                  "X-ClipConvert-Receipt":token,"Cache-Control":"no-store",
@@ -1296,6 +1490,112 @@ def stream_batch_autosave(bid:str,jid:str):
 
 class SaveReceipt(BaseModel):
     token:str=Field(min_length=30,max_length=128)
+
+
+class DownloadConfirmation(SaveReceipt):
+    bytes:int|None=Field(default=None,ge=1)
+
+
+class DownloadPreparation(BaseModel):
+    url:str=Field(min_length=1,max_length=2048)
+
+
+@app.post("/api/downloads/confirm")
+def confirm_download_saved(receipt:DownloadConfirmation):
+    """Delete only the exact file generations whose completed save is confirmed."""
+    with mutex:
+        key=receipt_key(receipt.token)
+        record=download_receipts.get(key)
+        if not record or record.get("status") not in ("complete","confirmed"):
+            raise HTTPException(409,"The download has not completed. Server copies were retained.")
+        if receipt.bytes is not None and receipt.bytes!=record.get("bytes"):
+            raise HTTPException(409,"The saved file size does not match the completed download. Server copies were retained.")
+        ids=list(record["jobs"])
+        if record["status"]=="confirmed":
+            return {"status":"downloaded","deleted":True,"job_ids":ids}
+        for jid,target in record["jobs"].items():
+            job=jobs.get(jid)
+            if (not job or job.get("media_generation")!=target["generation"] or
+                job.get("state") not in ("ready","downloaded")):
+                raise HTTPException(409,"This receipt belongs to a different or expired conversion. Server copies were retained.")
+            if transfer_refs.get(jid):
+                raise HTTPException(409,"A transfer is still active. Confirm the save again when it finishes.")
+        finish_downloads(ids,True)
+        if not all(jobs.get(jid,{}).get("state")=="downloaded" for jid in ids):
+            raise HTTPException(503,"The file was saved, but server cleanup could not finish. Please confirm the save again.")
+        record.update(status="confirmed",confirmed_at=time.time())
+        persist_download_receipt(key,record)
+        return {"status":"downloaded","deleted":True,"job_ids":ids}
+
+
+def batch_download_snapshot(bid,max_total_mb=0,receipt=None):
+    with mutex:
+        batch=batches.get(bid)
+        if not batch or batch["state"] not in ("working","stopping","paused","complete","partial","stopped"):
+            raise HTTPException(404,"The batch archive is not ready or has expired.")
+        items=[dict(jobs[jid]) for jid in batch["job_ids"] if jid in jobs]
+    ready=[job for job in items if job["state"]=="ready"
+           and job.get("file") and Path(job["file"]).is_file()]
+    if not ready:raise HTTPException(404,"No completed files are available.")
+    if max_total_mb and not 100<=max_total_mb<=4096:
+        raise HTTPException(400,"Choose a download part size between 100 and 4096 MB.")
+    route="/api/batches/"+bid+"/download"+("?max_total_mb="+str(max_total_mb) if max_total_mb else "")
+    if receipt:
+        with mutex:
+            record=download_receipts.get(receipt_key(receipt))
+            if not record or record.get("route")!=route:
+                raise HTTPException(409,"This download receipt does not match the selected batch.")
+            selected=list(record["jobs"])
+        available={job["id"]:job for job in ready}
+        if any(jid not in available for jid in selected):
+            raise HTTPException(409,"One of the prepared files is no longer available.")
+        ready=[available[jid] for jid in selected]
+    elif max_total_mb:
+        selected=[]
+        size=0
+        max_bytes=max_total_mb*1024*1024
+        for item in ready:
+            bytes_needed=Path(item["file"]).stat().st_size
+            if selected and size+bytes_needed>max_bytes:break
+            selected.append(item)
+            size+=bytes_needed
+        ready=selected
+    return items,ready,route
+
+
+@app.post("/api/downloads/prepare")
+def prepare_download(payload:DownloadPreparation):
+    """Provide native download links with a receipt known before navigation."""
+    parsed=urlparse(payload.url)
+    if parsed.scheme or parsed.netloc or parsed.fragment:
+        raise HTTPException(400,"Choose a download link from this converter.")
+    query=parse_qs(parsed.query,keep_blank_values=True)
+    single=re.fullmatch(r"/api/download/([a-f0-9]{32})(/folder)?",parsed.path)
+    batch=re.fullmatch(r"/api/batches/([a-f0-9]{32})/download",parsed.path)
+    if single and not query:
+        jid=single.group(1)
+        with mutex:
+            job=jobs.get(jid)
+            if not job or job.get("state")!="ready":
+                raise HTTPException(404,"This download is no longer available.")
+            ids=[jid]
+            if single.group(2):
+                filename=safe_media_name(job.get("title") or "Video")+" - "+jid[:8]+".zip"
+            else:
+                filename=(re.sub(r"[^a-zA-Z0-9._ -]","",job.get("title") or "download").strip()[:90] or "download")+"."+job["format"]
+        route=parsed.path
+    elif batch and set(query)<= {"max_total_mb"} and all(len(values)==1 for values in query.values()):
+        try:max_total_mb=int(query.get("max_total_mb",["0"])[0])
+        except ValueError:raise HTTPException(400,"Invalid download part size.")
+        _,selected,route=batch_download_snapshot(batch.group(1),max_total_mb)
+        ids=[job["id"] for job in selected]
+        filename="ClipConvert-"+batch.group(1)[:8]+("-part" if max_total_mb else "-all-videos")+".zip"
+    else:
+        raise HTTPException(400,"Choose a valid file or ZIP download link.")
+    token=create_download_receipt(ids,route)
+    return {"token":token,"filename":filename,"job_ids":ids,
+            "download_url":route+("&" if "?" in route else "?")+urlencode({"receipt":token}),
+            "confirm_url":"/api/downloads/confirm"}
 
 
 @app.post("/api/batches/{bid}/autosaved/{jid}")
@@ -1323,28 +1623,8 @@ def confirm_browser_saved(bid:str,jid:str,receipt:SaveReceipt):
 
 
 @app.get("/api/batches/{bid}/download")
-def download_batch(bid:str,max_total_mb:int=0):
-    with mutex:
-        batch=batches.get(bid)
-        if not batch or batch["state"] not in ("working","stopping","paused","complete","partial","stopped"):
-            raise HTTPException(404,"The batch archive is not ready or has expired.")
-        items=[dict(jobs[jid]) for jid in batch["job_ids"] if jid in jobs]
-    ready=[job for job in items if job["state"]=="ready"
-           and job.get("file") and Path(job["file"]).is_file()]
-    if not ready: raise HTTPException(404,"No completed files are available.")
-    if max_total_mb:
-        if not 100<=max_total_mb<=4096:
-            raise HTTPException(400,"Choose a download part size between 100 and 4096 MB.")
-        selected=[]
-        size=0
-        max_bytes=max_total_mb*1024*1024
-        for item in ready:
-            bytes_needed=Path(item["file"]).stat().st_size
-            if selected and size+bytes_needed>max_bytes:
-                break
-            selected.append(item)
-            size+=bytes_needed
-        ready=selected
+def download_batch(bid:str,max_total_mb:int=0,receipt:str|None=None):
+    items,ready,route=batch_download_snapshot(bid,max_total_mb,receipt)
     chosen={item["id"] for item in ready}
     entries=[]
     lines=[f"Batch results: {len(ready)} of {len(items)} videos ready",""]
@@ -1371,7 +1651,7 @@ def download_batch(bid:str,max_total_mb:int=0):
     entries.append(("Batch Results.txt","\n".join(lines)+"\n"))
     suffix="-part" if max_total_mb else "-all-videos"
     return stream_zip(entries,"ClipConvert-"+bid[:8]+suffix+".zip",
-                      [j["id"] for j in ready],batch_id=bid)
+                      [j["id"] for j in ready],batch_id=bid,receipt=receipt,receipt_route=route)
 
 
 @app.post("/api/jobs",status_code=202)
@@ -1572,7 +1852,7 @@ def get_job(jid:str):
         return public(jobs[jid])
 
 @app.get("/api/download/{jid}")
-def download(jid:str):
+def download(jid:str,receipt:str|None=None):
     cleanup()
     with mutex:
         job=jobs.get(jid)
@@ -1582,7 +1862,7 @@ def download(jid:str):
     if not file.is_file(): raise HTTPException(404,"The file is no longer available.")
     return stream_file_after_download(file,name,
         "audio/mpeg" if job["format"]=="mp3" else "video/mp4",jid,
-        batch_id=job.get("batch_id"))
+        batch_id=job.get("batch_id"),receipt=receipt)
 
 
 def safe_media_name(value:str)->str:
@@ -1593,7 +1873,7 @@ def safe_media_name(value:str)->str:
 
 
 @app.get("/api/download/{jid}/folder")
-def download_folder(jid:str):
+def download_folder(jid:str,receipt:str|None=None):
     """Stream each video's organized ZIP without a second disk copy."""
     with mutex:
         job=jobs.get(jid)
@@ -1617,7 +1897,7 @@ def download_folder(jid:str):
     )
     return stream_zip([(f"{folder}/{title}.{ext}",media),
                        (f"{folder}/Video Info.txt",details)],folder+".zip",[jid],
-                      batch_id=job.get("batch_id"))
+                      batch_id=job.get("batch_id"),receipt=receipt,receipt_route="/api/download/"+jid+"/folder")
 
 
 @app.get("/api/thumbnail/{vid}")

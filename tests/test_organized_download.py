@@ -58,9 +58,13 @@ class OrganizedDownloadTests(unittest.TestCase):
             info=archive.read(items[1]).decode()
             self.assertIn("Actual quality:",info)
             self.assertIn("My Test Audio",info)
-        self.assertEqual(client.get("/api/jobs/"+jid).json()["state"],"downloaded")
-        self.assertEqual(client.get(job["folder_url"]).status_code,404)
-        self.assertFalse((__import__("app").MEDIA/jid).exists())
+        self.assertEqual(client.get("/api/jobs/"+jid).json()["state"],"ready")
+        again=client.get(job["folder_url"])
+        self.assertEqual(again.status_code,200)
+        with zipfile.ZipFile(io.BytesIO(z.content)) as first, zipfile.ZipFile(io.BytesIO(again.content)) as second:
+            self.assertEqual(first.namelist(),second.namelist())
+            self.assertEqual(first.read(items[0]),second.read(items[0]))
+        self.assertTrue((__import__("app").MEDIA/jid).exists())
 
 if __name__=="__main__":
     unittest.main()

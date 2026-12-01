@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
 const origin = 'https://clipconvert-web-production.up.railway.app';
+const expectedScript = '20261130-facebook-recovery';
 const browser = await chromium.launch({ headless: true, args:['--no-sandbox'] });
 const screens=[{name:'desktop', width:1366,height:900},{name:'mobile',width:390,height:844}];
 
@@ -13,7 +14,8 @@ try {
       response=await page.goto(origin+'/',{waitUntil:'domcontentloaded',timeout:60000});
       if(response?.status()===200){
         const version=await page.locator('link[href*="/assets/site.css"]').getAttribute('href').catch(()=>null);
-        if(version?.includes('v=20261111-download-modes')){releaseReady=true;break;}
+        const script=await page.locator('script[src*="/assets/main.js"]').getAttribute('src').catch(()=>null);
+        if(version?.includes('v=20261130-confirmed-save') && script?.includes(expectedScript)){releaseReady=true;break;}
       }
       if(attempt%6===0)console.log('Waiting for matching deployed UI release',viewport.name,attempt);
       await page.waitForTimeout(5000);
@@ -145,7 +147,7 @@ try {
   });
   page.on('pageerror',error=>console.log('AUTOSAVE_PAGE_ERROR',error.message));
   await page.goto(origin+'/',{waitUntil:'domcontentloaded'});
-  await page.locator('script[src*="20261111-one-batch-download-modes"]').waitFor({state:'attached',timeout:30000});
+  await page.locator(`script[src*="${expectedScript}"]`).waitFor({state:'attached',timeout:30000});
   await page.evaluate((id)=>openSavedConversion('batch',id),bid);
   assert.equal(await page.locator('#modeAuto').getAttribute('aria-pressed'),'true');
   assert.equal(await page.locator('#batchDownload').isHidden(),true);
@@ -218,6 +220,89 @@ try {
   await page.close();
   console.log('BROWSER_AUTOSAVE_STREAM_AND_ACK_PASSED');
   console.log('BROWSER_MISSING_FOLDER_RECOVERY_ZIP_FALLBACK_PASSED');
+
+  // A save must finish on disk before confirmation can delete the server copy.
+  const downloadPage=await browser.newPage({acceptDownloads:true});
+  const singleId='dddddddddddddddddddddddddddddddd';
+  const fileBytes=Buffer.from('ClipConvert native download check');
+  const receiptToken='confirmed-download-test-token-1234567890';
+  let singleState='ready',singleConfirmations=0;
+  await downloadPage.addInitScript(()=>{
+    window.__saveClosed=false;window.__saveBytes=0;
+    window.showSaveFilePicker=async()=>({createWritable:async()=>({
+      write:async value=>{window.__saveBytes+=value.byteLength;},
+      close:async()=>{window.__saveClosed=true;},abort:async()=>{}
+    })});
+  });
+  await downloadPage.route('**/api/jobs/'+singleId,route=>route.fulfill({
+    status:200,contentType:'application/json',body:JSON.stringify({
+      id:singleId,state:singleState,progress:100,title:'Download check',format:'mp4',quality:0,
+      ...(singleState==='ready'?{download_url:'/api/download/'+singleId,folder_url:'/api/download/'+singleId+'/folder'}:{})
+    })}));
+  await downloadPage.route('**/api/download/'+singleId+'*',route=>route.fulfill({
+    status:200,contentType:'video/mp4',
+    headers:{'Content-Disposition':'attachment; filename="download-check.mp4"',
+      'Content-Length':String(fileBytes.length),'X-ClipConvert-Receipt':receiptToken},body:fileBytes
+  }));
+  await downloadPage.route('**/api/downloads/prepare',route=>route.fulfill({
+    status:200,contentType:'application/json',body:JSON.stringify({token:receiptToken,
+      download_url:'/api/download/'+singleId+'?receipt='+receiptToken,
+      confirm_url:'/api/downloads/confirm'})}));
+  await downloadPage.route('**/api/downloads/confirm',async route=>{
+    const receipt=route.request().postDataJSON();
+    assert.equal(receipt.token,receiptToken);
+    if(receipt.bytes!==undefined){
+      assert.equal(receipt.bytes,fileBytes.length);
+      assert.equal(await downloadPage.evaluate(()=>window.__saveClosed),true,
+        'Server deletion must wait for the local file to close successfully');
+    }
+    singleConfirmations++;singleState='downloaded';
+    await route.fulfill({status:200,contentType:'application/json',body:'{"deleted":true}'});
+  });
+  await downloadPage.goto(origin+'/?job='+singleId,{waitUntil:'domcontentloaded'});
+  const singleLink=downloadPage.locator('#folderDownload');
+  await singleLink.waitFor({state:'visible'});
+  assert.notEqual(await singleLink.getAttribute('download'),null);
+  const converterUrl=downloadPage.url();
+  await singleLink.click();
+  await downloadPage.waitForFunction(()=>document.querySelector('#manualSaveStatus').textContent.includes('removed from the online workspace'));
+  assert.equal(singleConfirmations,1);
+  assert.equal(await downloadPage.evaluate(()=>window.__saveBytes),fileBytes.length);
+  assert.equal(downloadPage.url(),converterUrl);
+
+  // A native browser download needs the user's explicit saved confirmation.
+  singleState='ready';
+  await downloadPage.evaluate(id=>{
+    window.showSaveFilePicker=undefined;openSavedConversion('job',id);
+  },singleId);
+  await singleLink.waitFor({state:'visible'});
+  const [download]=await Promise.all([
+    downloadPage.waitForEvent('download'),singleLink.click()
+  ]);
+  assert.equal(await download.failure(),null);
+  assert.equal(download.suggestedFilename(),'download-check.mp4');
+  assert.equal(downloadPage.url(),converterUrl,'Downloading must not replace ClipConvert with an API page');
+  assert.equal(singleConfirmations,1,'A native download alone must not acknowledge deletion');
+  await downloadPage.locator('#manualSaveDismiss').click();
+  assert.equal(singleConfirmations,1,'Keeping an unconfirmed file must not delete its online copy');
+  assert.match(await downloadPage.locator('#manualSaveStatus').textContent(),/remains available/);
+  assert.equal(await downloadPage.locator('#manualSaveConfirm').isHidden(),true);
+  const [retriedDownload]=await Promise.all([
+    downloadPage.waitForEvent('download'),singleLink.click()
+  ]);
+  assert.equal(await retriedDownload.failure(),null,
+    'Dismissing an unconfirmed native save must allow another download');
+  assert.equal(singleConfirmations,1);
+  await downloadPage.locator('#manualSaveConfirm').click();
+  await downloadPage.waitForFunction(()=>document.querySelector('#manualSaveStatus').textContent.includes('removed from the online workspace'));
+  assert.equal(singleConfirmations,2);
+  await downloadPage.evaluate(()=>updateProgress({state:'error',format:'mp4',quality:0,
+    error:'Facebook did not make this video available to the converter.'}));
+  assert.equal(await singleLink.isHidden(),true);
+  assert.equal(await downloadPage.locator('#downloadButton').isHidden(),true);
+  assert.equal(await downloadPage.locator('#folderHelp').isHidden(),true);
+  await downloadPage.close();
+  console.log('SINGLE_DOWNLOAD_STAYS_ON_CONVERTER_AND_CLEARS_STALE_LINKS_PASSED');
 
   console.log('CLIPCONVERT_FIRST_PAINT_AND_MOBILE_PASSED');
 } finally {

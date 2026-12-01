@@ -36,6 +36,14 @@ def wait_batch(bid):
     raise AssertionError("Batch did not finish")
 
 
+def confirm_saved(response):
+    receipt=response.headers.get("x-clipconvert-receipt")
+    if not receipt:raise AssertionError("Completed download has no save receipt")
+    result=client.post("/api/downloads/confirm",json={"token":receipt,"bytes":len(response.content)})
+    if result.status_code!=200:raise AssertionError(result.text)
+    return result.json()
+
+
 class BatchTests(unittest.TestCase):
     def test_requires_rights(self):
         r=client.post("/api/batches",json={
@@ -112,6 +120,8 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(zip_response.status_code,200)
             with zipfile.ZipFile(io.BytesIO(zip_response.content)) as archive:
                 self.assertEqual(len([x for x in archive.namelist() if x.endswith(".mp4")]),1)
+            self.assertEqual(module.jobs[ready_id]["state"],"ready")
+            confirm_saved(zip_response)
             self.assertEqual(module.jobs[ready_id]["state"],"downloaded")
         finally:
             module.batches.pop(bid,None)
@@ -163,6 +173,7 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(zipped.status_code,200,zipped.text[:200])
             with zipfile.ZipFile(io.BytesIO(zipped.content)) as archive:
                 self.assertIsNone(archive.testzip())
+            confirm_saved(zipped)
             self.assertEqual(client.get("/api/batches/"+bid).json()["available"],0)
 
     def test_partial_zip_download_frees_space_and_resumes_storage_failure(self):
@@ -192,6 +203,7 @@ class BatchTests(unittest.TestCase):
                 with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
                     self.assertIsNone(archive.testzip())
                     self.assertEqual(len([x for x in archive.namelist() if x.endswith(".mp4")]),1)
+                confirm_saved(response)
                 finished=wait_batch(bid)
                 self.assertEqual(finished["succeeded"],2,finished)
                 self.assertEqual(finished["failed"],0,finished)
@@ -236,6 +248,7 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(response.status_code,200,response.text[:100])
                 with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
                     self.assertIsNone(archive.testzip())
+                confirm_saved(response)
                 resumed=wait_batch(new_id)
                 self.assertEqual(resumed["state"],"complete",resumed)
                 self.assertEqual(resumed["succeeded"],2,resumed)
@@ -314,6 +327,8 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(downloaded.status_code,200,downloaded.text[:200])
         with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
             self.assertIsNone(archive.testzip())
+        self.assertTrue(media.exists())
+        confirm_saved(downloaded)
         self.assertFalse(media.exists())
         self.assertNotIn(bid,module.active_batch_transfers,
                          "A completed transfer must release the batch's download lock")
@@ -349,6 +364,8 @@ class BatchTests(unittest.TestCase):
             self.assertTrue(all(z.getinfo(p).compress_type==zipfile.ZIP_STORED for p in files))
             self.assertIn("2 of 2 videos ready",z.read("Batch Results.txt").decode())
             self.assertEqual(z.read(files[0]),("test converted media for "+V1).encode()*100)
+        self.assertEqual(client.get("/api/batches/"+bid).json()["available"],2)
+        confirm_saved(result)
         after=client.get("/api/batches/"+bid).json()
         self.assertEqual(after["succeeded"],2)
         self.assertEqual(after["available"],0)
@@ -407,7 +424,7 @@ class BatchTests(unittest.TestCase):
             json={"token":"x"*40}).status_code,404)
         self.assertTrue(Path(module.jobs[other_job]["file"]).is_file())
 
-    def test_single_folder_download_releases_media(self):
+    def test_single_folder_download_retains_media_for_browser_retry(self):
         with patch.object(module,"convert",mock_conversion):
             response=client.post("/api/jobs",json={
                 "url":"https://youtu.be/"+V3,"format":"mp3",
@@ -423,8 +440,8 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(z.status_code,200)
         with zipfile.ZipFile(io.BytesIO(z.content)) as archive:
             self.assertIsNone(archive.testzip())
-        self.assertEqual(client.get("/api/jobs/"+jid).json()["state"],"downloaded")
-        self.assertFalse((module.MEDIA/jid).exists())
+        self.assertEqual(client.get("/api/jobs/"+jid).json()["state"],"ready")
+        self.assertTrue((module.MEDIA/jid).exists())
 
     def test_thirty_two_video_zip_streams_without_archive_disk_space(self):
         # Reproduce the 32-link failure without contacting YouTube.
@@ -449,6 +466,7 @@ class BatchTests(unittest.TestCase):
             files=[name for name in archive.namelist() if name.endswith(".mp4")]
             self.assertEqual(len(files),32)
             self.assertIn("32 of 32 videos ready",archive.read("Batch Results.txt").decode())
+        confirm_saved(downloaded)
         self.assertEqual(client.get("/api/batches/"+bid).json()["available"],0)
 
     def test_new_batch_rejected_gracefully_when_storage_is_full(self):
