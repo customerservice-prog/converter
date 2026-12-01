@@ -145,6 +145,7 @@ async function confirmManualSave(){
   if(!manualSavePending)return;
   const receipt=manualSavePending;
   $("manualSaveConfirm").disabled=true;$("manualSaveCleanup").disabled=true;
+  $("manualSaveDismiss").disabled=true;
   try{
     const payload={token:receipt.token};
     if(Number.isFinite(receipt.bytes))payload.bytes=receipt.bytes;
@@ -152,6 +153,7 @@ async function confirmManualSave(){
       headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}));
     manualSavePending=null;
     $("manualSaveConfirm").hidden=true;$("manualSaveCleanup").hidden=true;
+    $("manualSaveDismiss").hidden=true;
     $("manualSaveNative").hidden=true;
     $("manualSaveTitle").textContent="Saved to your computer";
     manualSaveMessage("Your file is saved. The downloaded video was removed from the online workspace.");
@@ -164,9 +166,21 @@ async function confirmManualSave(){
       :error.message||"The download has not finished. Wait until the file is saved, then confirm again.");
     $("manualSaveCleanup").hidden=!receipt.saved;
     $("manualSaveConfirm").hidden=Boolean(receipt.saved);
+    $("manualSaveDismiss").hidden=Boolean(receipt.saved);
   }finally{
     $("manualSaveConfirm").disabled=false;$("manualSaveCleanup").disabled=false;
+    $("manualSaveDismiss").disabled=false;
   }
+}
+function dismissPendingManualSave(){
+  if(manualSaveBusy || !manualSavePending || manualSavePending.saved || $("manualSaveDismiss").disabled)return;
+  // A native download can be blocked or cancelled. Forgetting its receipt
+  // must never acknowledge a save or delete its server media.
+  manualSavePending=null;manualSaveLast=null;
+  $("manualSaveConfirm").hidden=true;$("manualSaveCleanup").hidden=true;
+  $("manualSaveNative").hidden=true;$("manualSaveDismiss").hidden=true;
+  $("manualSaveTitle").textContent="File kept available";
+  manualSaveMessage("Your video remains available to download. You can try again or choose another file.");
 }
 async function saveManualDownload(link,native=false){
   if(manualSaveBusy){manualSaveMessage("A download is already in progress. Let it finish first.");return;}
@@ -178,6 +192,7 @@ async function saveManualDownload(link,native=false){
   manualSaveBusy=true;
   $("manualSaveTitle").textContent="Save "+name;
   $("manualSaveConfirm").hidden=true;$("manualSaveCleanup").hidden=true;
+  $("manualSaveDismiss").hidden=true;
   $("manualSaveNative").hidden=true;
   let writer=null,reader=null,saved=false;
   const context={jobId:(target.local.match(/^\/api\/download\/([a-f0-9]{32})/)||[])[1]||null,
@@ -193,6 +208,7 @@ async function saveManualDownload(link,native=false){
       document.body.appendChild(anchor);anchor.click();anchor.remove();
       manualSaveMessage("Check your browser's Downloads list. Once the file is saved, confirm below to remove its online copy. A blocked or canceled download stays available.");
       $("manualSaveConfirm").hidden=false;
+      $("manualSaveDismiss").hidden=false;
       $("manualSaveNative").textContent="Try the browser download again";
       $("manualSaveNative").hidden=false;
       return;
@@ -1069,6 +1085,7 @@ document.addEventListener("DOMContentLoaded",()=>{
   });
   $("manualSaveConfirm").addEventListener("click",()=>void confirmManualSave());
   $("manualSaveCleanup").addEventListener("click",()=>void confirmManualSave());
+  $("manualSaveDismiss").addEventListener("click",dismissPendingManualSave);
   $("manualSaveCancel").addEventListener("click",()=>manualSaveAbort?.abort());
   $("manualSaveNative").addEventListener("click",()=>{
     if(manualSavePending?.saved)return;

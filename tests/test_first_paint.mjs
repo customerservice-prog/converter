@@ -283,6 +283,16 @@ try {
   assert.equal(download.suggestedFilename(),'download-check.mp4');
   assert.equal(downloadPage.url(),converterUrl,'Downloading must not replace ClipConvert with an API page');
   assert.equal(singleConfirmations,1,'A native download alone must not acknowledge deletion');
+  await downloadPage.locator('#manualSaveDismiss').click();
+  assert.equal(singleConfirmations,1,'Keeping an unconfirmed file must not delete its online copy');
+  assert.match(await downloadPage.locator('#manualSaveStatus').textContent(),/remains available/);
+  assert.equal(await downloadPage.locator('#manualSaveConfirm').isHidden(),true);
+  const [retriedDownload]=await Promise.all([
+    downloadPage.waitForEvent('download'),singleLink.click()
+  ]);
+  assert.equal(await retriedDownload.failure(),null,
+    'Dismissing an unconfirmed native save must allow another download');
+  assert.equal(singleConfirmations,1);
   await downloadPage.locator('#manualSaveConfirm').click();
   await downloadPage.waitForFunction(()=>document.querySelector('#manualSaveStatus').textContent.includes('removed from the online workspace'));
   assert.equal(singleConfirmations,2);
