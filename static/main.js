@@ -76,6 +76,7 @@ function getId(raw){
 }
 let format="mp3",pollTimer=null,batchTimer=null,sourceType="youtube";
 let jobPollErrors=0,batchPollErrors=0;
+const APP_BASE=document.documentElement.dataset.basePath||"";
 function enteredBatchLinks(){
   return $("batchUrls").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
 }
@@ -120,6 +121,122 @@ async function jsonOrError(res){
     throw error;
   }
   return json;
+}
+
+let manualSaveBusy=false,manualSavePending=null,manualSaveAbort=null,manualSaveLast=null;
+function downloadName(title,extension){
+  const name=String(title||"Video").replace(/[<>:"/\\|?*\u0000-\u001f]/g,"_").replace(/\s+/g," ").trim().replace(/[. ]+$/,"").slice(0,110)||"Video";
+  return name+"."+extension;
+}
+function manualSaveMessage(message){
+  $("manualSavePanel").hidden=false;
+  $("manualSaveStatus").textContent=message;
+}
+function manualDownloadUrl(href){
+  const url=new URL(href,location.origin);
+  if(url.origin!==location.origin)throw new Error("This download is not from ClipConvert.");
+  const path=APP_BASE && url.pathname.startsWith(APP_BASE+"/")
+    ?url.pathname.slice(APP_BASE.length):url.pathname;
+  if(!/^\/api\/(?:download\/[a-f0-9]{32}(?:\/folder)?|batches\/[a-f0-9]{32}\/download)$/.test(path))
+    throw new Error("This download link is unavailable. Refresh the conversion and try again.");
+  return {url:url.pathname+url.search,local:path+url.search};
+}
+async function confirmManualSave(){
+  if(!manualSavePending)return;
+  const receipt=manualSavePending;
+  $("manualSaveConfirm").disabled=true;$("manualSaveCleanup").disabled=true;
+  try{
+    const payload={token:receipt.token};
+    if(Number.isFinite(receipt.bytes))payload.bytes=receipt.bytes;
+    await jsonOrError(await fetch("/api/downloads/confirm",{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}));
+    manualSavePending=null;
+    $("manualSaveConfirm").hidden=true;$("manualSaveCleanup").hidden=true;
+    $("manualSaveNative").hidden=true;
+    $("manualSaveTitle").textContent="Saved to your computer";
+    manualSaveMessage("Your file is saved. The downloaded video was removed from the online workspace.");
+    refreshHistory();
+    if(receipt.batchId && receipt.batchId===activeBatchId)pollBatch(receipt.batchId);
+    else if(receipt.jobId && receipt.jobId===activeJobId)poll(receipt.jobId);
+  }catch(error){
+    manualSaveMessage(receipt.saved
+      ?"Your file is saved. The online copy could not be removed yet. Choose Finish removing the online copy to try again."
+      :error.message||"The download has not finished. Wait until the file is saved, then confirm again.");
+    $("manualSaveCleanup").hidden=!receipt.saved;
+    $("manualSaveConfirm").hidden=Boolean(receipt.saved);
+  }finally{
+    $("manualSaveConfirm").disabled=false;$("manualSaveCleanup").disabled=false;
+  }
+}
+async function saveManualDownload(link,native=false){
+  if(manualSaveBusy){manualSaveMessage("A download is already in progress. Let it finish first.");return;}
+  if(manualSavePending){manualSaveMessage("Please finish confirming the previous saved file before starting another download.");return;}
+  let target;
+  try{target=manualDownloadUrl(link.href);}catch(error){manualSaveMessage(error.message);return;}
+  const name=link.dataset.downloadName||"ClipConvert.zip";
+  manualSaveLast={href:link.href,dataset:{...link.dataset,downloadName:name}};
+  manualSaveBusy=true;
+  $("manualSaveTitle").textContent="Save "+name;
+  $("manualSaveConfirm").hidden=true;$("manualSaveCleanup").hidden=true;
+  $("manualSaveNative").hidden=true;
+  let writer=null,reader=null,saved=false;
+  const context={jobId:(target.local.match(/^\/api\/download\/([a-f0-9]{32})/)||[])[1]||null,
+    batchId:link.dataset.batchId||(target.local.match(/^\/api\/batches\/([a-f0-9]{32})/)||[])[1]||null};
+  try{
+    if(native || typeof window.showSaveFilePicker!=="function"){
+      manualSaveMessage("Preparing your browser download…");
+      const prepared=await jsonOrError(await fetch("/api/downloads/prepare",{method:"POST",
+        headers:{"Content-Type":"application/json"},body:JSON.stringify({url:target.local})}));
+      manualSavePending={token:prepared.token,saved:false,...context};
+      const anchor=document.createElement("a");
+      anchor.href=prepared.download_url;anchor.download=name;
+      document.body.appendChild(anchor);anchor.click();anchor.remove();
+      manualSaveMessage("Check your browser's Downloads list. Once the file is saved, confirm below to remove its online copy. A blocked or canceled download stays available.");
+      $("manualSaveConfirm").hidden=false;
+      $("manualSaveNative").textContent="Try the browser download again";
+      $("manualSaveNative").hidden=false;
+      return;
+    }
+    // Request the picker before awaiting a network call so the user's click
+    // remains the gesture authorizing the save dialog.
+    const handle=await window.showSaveFilePicker({suggestedName:name});
+    manualSaveAbort=new AbortController();
+    $("manualSaveCancel").hidden=false;
+    manualSaveMessage("Saving to your computer…");
+    const response=await fetch(target.url,{signal:manualSaveAbort.signal,cache:"no-store"});
+    if(!response.ok)await jsonOrError(response);
+    const token=response.headers.get("X-ClipConvert-Receipt");
+    if(!token || !response.body)throw new Error("The server could not prepare a confirmed download. Refresh and try again.");
+    writer=await handle.createWritable();
+    reader=response.body.getReader();
+    let bytes=0,lastUpdate=0;
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      await writer.write(value);bytes+=value.byteLength;
+      if(Date.now()-lastUpdate>500){
+        manualSaveMessage("Saving to your computer… "+(bytes/1048576).toFixed(1)+" MB");
+        lastUpdate=Date.now();
+      }
+    }
+    const expected=Number(response.headers.get("Content-Length")||0);
+    if(expected && bytes!==expected)throw new Error("The download was interrupted before the complete file arrived.");
+    await writer.close();writer=null;saved=true;
+    manualSavePending={token,bytes,saved:true,...context};
+    $("manualSaveCancel").hidden=true;
+    manualSaveMessage("File saved. Removing the online copy…");
+    await confirmManualSave();
+  }catch(error){
+    if(writer)try{await writer.abort();}catch{}
+    if(reader)try{await reader.cancel();}catch{}
+    manualSaveMessage(error.name==="AbortError"
+      ?"Save canceled. Your video is still available to download."
+      :(error.message||"The file could not be saved.")+" Your video is still available. Try again or use standard browser download.");
+    $("manualSaveNative").hidden=saved;
+  }finally{
+    if(!saved && manualSaveAbort)manualSaveAbort.abort();
+    manualSaveAbort=null;manualSaveBusy=false;$("manualSaveCancel").hidden=true;
+  }
 }
 
 const HISTORY_KEY="clipconvert-recent-v1";
@@ -528,11 +645,25 @@ async function retryBatch(){
 }
 
 function updateProgress(data){
+  // History and retry reuse this panel. Only a completed job may expose
+  // download controls; otherwise a previous job's link can remain visible.
+  const ready=data.state==="ready";
+  $("downloadButton").hidden=!ready;
+  $("folderDownload").hidden=!ready;
+  $("folderHelp").hidden=!ready;
+  $("uploadFallbackButton").hidden=data.state!=="error";
+  if(!ready){
+    $("downloadButton").removeAttribute("href");
+    $("folderDownload").removeAttribute("href");
+  }
+  if(data.state!=="error")showError("jobError","");
   $("jobTitle").textContent=data.title||"Preparing your video…";
   $("jobStatus").textContent=data.state==="queued" && data.queue_position
     ? "Waiting in queue · position "+data.queue_position
     : (data.message||"Working on it…");
   $("retryVideoButton").hidden=!data.retry_url;
+  $("retryVideoButton").textContent=data.state==="downloaded"
+    ?"↻ Convert again":"↻ Retry this video";
   $("jobStop").hidden=!["queued","working"].includes(data.state);
   $("jobStop").disabled=Boolean(data.cancel_requested);
   $("jobStop").textContent=data.cancel_requested?"Stopping…":"■ Stop conversion";
@@ -550,12 +681,15 @@ function updateProgress(data){
   if(data.state==="ready"){
     $("jobPercent").textContent="100%";
     $("downloadButton").href=data.folder_url || data.download_url;
+    $("downloadButton").dataset.downloadName=downloadName(data.title,"zip");
     $("downloadButton").textContent="↓ Download "+data.format.toUpperCase()+" folder (.zip)";
     $("downloadButton").hidden=false;
     $("folderDownload").href=data.download_url;
+    $("folderDownload").dataset.downloadName=downloadName(data.title,data.format);
     $("folderDownload").hidden=!data.download_url;
     $("folderDownload").textContent="↓ Download "+data.format.toUpperCase()+" file only (fastest)";
     $("jobStatus").textContent="Your file is ready!";
+    $("folderHelp").textContent="Choose where to save your file. Its online copy is removed after a successful save. Interrupted downloads can be retried.";
   }
   if(data.state==="cancelled"){
     $("jobStatus").textContent="Stopped — no more processing";
@@ -566,9 +700,12 @@ function updateProgress(data){
   if(data.state==="error"){
     showError("jobError",data.error||"Conversion failed.");
     $("jobStatus").textContent="Unable to convert";
-    $("jobTitle").textContent=String(data.error||"").toLowerCase().includes("sign-in verification")
-      ?"YouTube access is restricted"
-      :"This conversion could not be completed";
+    const errorText=String(data.error||"").toLowerCase();
+    $("jobTitle").textContent=errorText.includes("facebook")
+      ?"Facebook could not provide this video"
+      :errorText.includes("sign-in verification")
+        ?"YouTube access is restricted"
+        :"This conversion could not be completed";
     $("uploadFallbackButton").hidden=false;
   }
 }
@@ -625,6 +762,10 @@ function makeBatchRow(item,index){
   if(downloadMode==="manual" && item.state==="ready" && item.download_url){
     const link=document.createElement("a");
     link.href=item.folder_url||item.download_url;
+    link.download="";
+    link.dataset.downloadName=downloadName(item.title,"zip");
+    link.dataset.batchId=activeBatchId||"";
+    link.addEventListener("click",event=>{event.preventDefault();void saveManualDownload(link);});
     link.textContent="↓ Folder";
     link.className="batch-item-download";
     link.setAttribute("aria-label","Download folder for "+(item.title||"video "+(index+1)));
@@ -673,6 +814,8 @@ function updateBatchPanel(data){
   // Group large batches into ~1.5 GB chunks so no huge archive is buffered.
   $("batchDownload").href=data.download_url
     ?data.download_url+"?max_total_mb=1500":"#";
+  $("batchDownload").dataset.downloadName="ClipConvert-"+data.id.slice(0,8)+".zip";
+  $("batchDownload").dataset.batchId=data.id;
   $("batchDownload").hidden=!data.download_url || downloadMode!=="manual";
   $("batchDownload").setAttribute("aria-disabled",String(autoSaveBusy));
   $("batchDownload").style.opacity=autoSaveBusy?".48":"1";
@@ -684,8 +827,10 @@ function updateBatchPanel(data){
   $("batchStop").disabled=data.state==="stopping";
   $("batchStop").textContent=data.state==="stopping"?"Stopping…":"■ Stop conversions (keep completed videos)";
   const resumeMode=paused || ((data.state==="partial"||data.state==="failed")&&hadStorageFailures);
+  const retryableFailures=Number(data.retryable_failed ??
+    items.filter(item=>item.state==="error" && item.retryable!==false).length);
   $("batchRetry").dataset.action=resumeMode?"resume":"retry";
-  $("batchRetry").hidden=!resumeMode && !(terminal && Number(data.failed)>0);
+  $("batchRetry").hidden=!resumeMode && !(terminal && retryableFailures>0);
   $("batchRetry").textContent=resumeMode?"↻ Resume remaining videos":"↻ Retry only failed videos";
   $("batchRetry").disabled=paused && storageBlocked;
   if(paused && storageBlocked)
@@ -904,18 +1049,31 @@ document.addEventListener("DOMContentLoaded",()=>{
   $("youtubeSourceButton").addEventListener("click",()=>setSource("youtube"));
   $("batchSourceButton").addEventListener("click",()=>setSource("batch"));
   $("batchUrls").addEventListener("input",updateBatchCount);
+  for(const id of ["downloadButton","folderDownload"]){
+    $(id).addEventListener("click",event=>{
+      event.preventDefault();
+      void saveManualDownload($(id));
+    });
+  }
   $("batchDownload").addEventListener("click",e=>{
+    e.preventDefault();
     if(downloadMode!=="manual" || autoSaveBusy){
       e.preventDefault();
       setAutoSaveStatus("Finish or pause the current automatic transfer before starting a ZIP download.");
       return;
     }
-    // Refresh the visible count after the browser completes a ZIP transfer.
-    // The link itself remains the browser's native one-click download.
-    const bid=activeBatchId;
-    if(!bid)return;
-    for(const ms of [5000,20000,60000,120000])
-      setTimeout(()=>{if(activeBatchId===bid)pollBatch(bid)},ms);
+    void saveManualDownload($("batchDownload"));
+  });
+  $("batchOlderDownload").addEventListener("click",event=>{
+    event.preventDefault();void saveManualDownload($("batchOlderDownload"));
+  });
+  $("manualSaveConfirm").addEventListener("click",()=>void confirmManualSave());
+  $("manualSaveCleanup").addEventListener("click",()=>void confirmManualSave());
+  $("manualSaveCancel").addEventListener("click",()=>manualSaveAbort?.abort());
+  $("manualSaveNative").addEventListener("click",()=>{
+    if(manualSavePending?.saved)return;
+    manualSavePending=null;
+    if(manualSaveLast)void saveManualDownload(manualSaveLast,true);
   });
   $("batchReset").addEventListener("click",resetBatch);
   $("batchRetry").addEventListener("click",retryBatch);
@@ -977,10 +1135,21 @@ document.addEventListener("DOMContentLoaded",()=>{
     const isOpen=document.querySelector(".nav").classList.toggle("open");
     $("mobileMenu").setAttribute("aria-expanded",String(isOpen));
   });
-  const path=window.location.pathname.replace(/\/$/,"")||"/";
+  const path=(APP_BASE?window.location.pathname.slice(APP_BASE.length):window.location.pathname).replace(/\/$/,"")||"/";
   if(path!=="/"){activatePage(path);$("headerAction").href="/#converter";}
   document.querySelectorAll("[data-nav]").forEach(a=>a.classList.toggle("active",a.getAttribute("href")===path));
   const params=new URLSearchParams(location.search);
+  if(APP_BASE && params.get("embedded")==="1"){
+    document.documentElement.dataset.embedded="true";
+    const reportHeight=()=>window.parent.postMessage({type:"clipconvert:resize",height:document.documentElement.scrollHeight},location.origin);
+    if(typeof ResizeObserver==="function")new ResizeObserver(reportHeight).observe(document.body);
+    reportHeight();
+  }
   if(params.get("format")==="mp4")setFormat("mp4");
   if(params.has("url"))$("videoUrl").value=params.get("url");
+  const linkedJob=params.get("job");
+  if(path==="/" && /^[a-f0-9]{32}$/.test(linkedJob||"")){
+    rememberConversion("job",linkedJob);
+    void openSavedConversion("job",linkedJob);
+  }
 });

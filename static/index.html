@@ -20,8 +20,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=optional">
-  <link rel="stylesheet" href="/assets/site.css?v=20261111-download-modes">
-  <script defer src="/assets/main.js?v=20261111-facebook-source"></script>
+  <link rel="stylesheet" href="/assets/site.css?v=20261130-confirmed-save">
+  <script defer src="/assets/main.js?v=20261130-facebook-recovery"></script>
 </head>
 <body class="premium-ui">
   <div class="ambient ambient-a"></div><div class="ambient ambient-b"></div><div class="ambient ambient-c" aria-hidden="true"></div>
@@ -109,8 +109,8 @@
                 <p id="autoSaveStatus" class="autosave-status" aria-live="polite">Waiting for you to choose a folder. Existing completed files are safe.</p>
               </div>
               <div id="manualDownloadPanel" class="manual-download-panel" hidden>
-                <a id="batchDownload" class="download-button" href="#" hidden>↓ Download ready videos (.zip)</a>
-                <a id="batchOlderDownload" class="download-button" href="#" hidden>↓ Download completed videos from earlier batch</a>
+                <a id="batchDownload" class="download-button" href="#" download hidden>↓ Download ready videos (.zip)</a>
+                <a id="batchOlderDownload" class="download-button" href="#" download hidden>↓ Download completed videos from earlier batch</a>
                 <p class="batch-note">One ZIP at a time, up to approximately 1.5 GB. If you change to automatic saving, no ZIP transfer will run at the same time.</p>
               </div>
               <button id="batchOlderOpen" type="button" class="fallback-button" hidden>View earlier batch holding completed videos</button>
@@ -125,14 +125,22 @@
               <div class="progress-top"><strong id="jobStatus">Working on it…</strong><span id="jobPercent">0%</span></div>
               <div class="progress-track" role="progressbar" aria-label="Conversion progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack"><span id="progressFill"></span></div>
               <div class="job-error" id="jobError" role="alert" hidden></div>
-              <a id="downloadButton" class="download-button" href="#" hidden>↓ Download your file</a>
-              <a id="folderDownload" class="folder-download-button" href="#" hidden>↓ Download file only (fastest)</a>
-              <p id="folderHelp" class="folder-help">The main download is a ZIP containing a dedicated folder for each video. Choose the file-only link for the fastest download.</p>
+              <a id="downloadButton" class="download-button" href="#" download hidden>↓ Download your file</a>
+              <a id="folderDownload" class="folder-download-button" href="#" download hidden>↓ Download file only (fastest)</a>
+              <p id="folderHelp" class="folder-help" hidden>The main download is a ZIP containing a dedicated folder for each video. Choose the file-only link for the fastest download.</p>
               <button id="uploadFallbackButton" type="button" class="fallback-button" hidden>↑ Convert a file from your device instead</button>
               <button id="jobStop" type="button" class="fallback-button" hidden>■ Stop conversion</button>
               <button id="retryVideoButton" type="button" class="fallback-button" hidden>↻ Retry this video</button>
               <button id="resetButton" type="button" class="start-over">↶ Convert another video</button>
             </div>
+            <section id="manualSavePanel" class="autosave-panel" aria-live="polite" hidden>
+              <strong id="manualSaveTitle">Save your download</strong>
+              <p id="manualSaveStatus" class="autosave-status"></p>
+              <button id="manualSaveCancel" type="button" class="fallback-button" hidden>Cancel download</button>
+              <button id="manualSaveConfirm" type="button" class="fallback-button" hidden>I saved the file — remove the online copy</button>
+              <button id="manualSaveCleanup" type="button" class="fallback-button" hidden>Finish removing the online copy</button>
+              <button id="manualSaveNative" type="button" class="start-over" hidden>Use standard browser download</button>
+            </section>
           </div>
           <div class="hero-caption"><span class="small-star" aria-hidden="true">▶</span> You bring the link. We handle the format.</div>
         </section>
